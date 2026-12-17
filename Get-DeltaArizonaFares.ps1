@@ -375,6 +375,7 @@ function Get-ShoppingItineraries {
             $itineraries += ConvertTo-Itinerary -Entry $entry
         }
         catch {
+            $script:skippedResults += 1
             Write-RunLog ("Skipped one result that could not be read: {0}" -f $_.Exception.Message)
         }
     }
@@ -852,7 +853,33 @@ function Get-QualifyingDirections {
     return $matched
 }
 
+function Assert-SearchComplete {
+    param([int]$Failures, [int]$Skipped, [int]$SavedCount)
+    if ($Failures -gt 0 -or $Skipped -gt 0) {
+        throw ("Incomplete fare check: {0} search failure(s), {1} unreadable result(s), {2} row(s) saved. See earlier log entries." -f $Failures, $Skipped, $SavedCount)
+    }
+}
+
 function Invoke-SelfTest {
+    # A complete search with no deals succeeds. Partial results must fail even after a save.
+    Assert-SearchComplete 0 0 0
+    Assert-SearchComplete 0 0 2
+    foreach ($case in @('one date failed', 'return failed after save', 'unreadable result')) {
+        $failed = $false
+        try {
+            switch ($case) {
+                'one date failed' { Assert-SearchComplete 1 0 0 }
+                'return failed after save' { Assert-SearchComplete 1 0 1 }
+                'unreadable result' { Assert-SearchComplete 0 1 1 }
+            }
+        }
+        catch {
+            if ($_.Exception.Message -notlike 'Incomplete fare check*') { throw }
+            $failed = $true
+        }
+        if (-not $failed) { throw "Missing failure status for $case" }
+    }
+
     $expected = 'GhoSCjIwMjctMDItMjdqBRIDSkFYcgUSA1RVUxoaEgoyMDI3LTAzLTA2agUSA1RVU3IFEgNKQVhCAQFIAZgBAQ=='
     $actual = Get-SearchTfs -Depart '2027-02-27' -ReturnDate '2027-03-06'
     if ($actual -ne $expected) {
@@ -933,6 +960,7 @@ try {
 
     $saved = @()
     $searchFailures = 0
+    $script:skippedResults = 0
     foreach ($depart in $DepartureDate) {
         $parsedDepart = [datetime]::MinValue
         if (-not [datetime]::TryParse($depart, [ref]$parsedDepart)) {
@@ -958,6 +986,7 @@ try {
                 $first = Open-SearchPage -Url $searchUrl
                 if ($first) { $outboundAll = @(Get-ShoppingItineraries -Raw $first.Body) }
             }
+            if ($outboundAll.Count -eq 0) { throw 'No readable outbound results after retry.' }
             Write-RunLog ("{0} outbound itineraries read." -f $outboundAll.Count)
             $outboundMatches = @(Get-QualifyingDirections -Itineraries $outboundAll)
             if ($outboundMatches.Count -eq 0) {
@@ -965,42 +994,37 @@ try {
                 continue
             }
 
-            $dateRows = @()
+            $reload = $false
             foreach ($outbound in $outboundMatches) {
-                Write-RunLog ('Outbound candidate: {0}' -f (Format-Itinerary $outbound))
-                $clicked = Select-ItineraryCard -Itinerary $outbound
-                Write-RunLog "Opened return choices: $clicked"
-                if ($clicked -ne 'clicked') {
-                    Write-RunLog "Could not open return flights for that outbound ($clicked)."
-                    continue
-                }
-                $returnLoad = Wait-ShoppingBody -Seconds 20 -IgnoreRequestIds @($first.RequestId)
-                if (-not $returnLoad) {
-                    Write-RunLog 'Return flights did not load.'
-                    continue
-                }
-                $returnAll = @(Get-ShoppingItineraries -Raw $returnLoad.Body)
-                $returnMatches = @(Get-QualifyingDirections -Itineraries $returnAll)
-                if ($returnMatches.Count -eq 0) {
-                    Write-RunLog 'No matching Delta return with a short Atlanta layover under the price cap.'
-                }
-                foreach ($returnTrip in $returnMatches) {
-                    $row = New-FareRow -Outbound $outbound -ReturnTrip $returnTrip -Depart $depart -ReturnDate $returnDate -SearchUrl $searchUrl -Cabin $cabin
-                    $dateRows += $row
-                    Write-RunLog ('MATCH ${0}: {1} out, {2} back ({3}). Atlanta layovers {4} and {5} minutes.' -f $row.PriceUsd, $row.OutboundFlights, $row.ReturnFlights, $row.OutboundRoute, $row.OutboundAtlLayoverMinutes, $row.ReturnAtlLayoverMinutes)
-                }
-                if ($outbound -ne $outboundMatches[-1]) {
-                    $first = Open-SearchPage -Url $searchUrl
-                    if (-not $first) {
-                        Write-RunLog 'Could not reload outbound results for the next candidate.'
-                        break
+                try {
+                    Write-RunLog ('Outbound candidate: {0}' -f (Format-Itinerary $outbound))
+                    # Start from the outbound page even when the previous return timed out.
+                    if ($reload) {
+                        $first = Open-SearchPage -Url $searchUrl
+                        if (-not $first) { throw 'Could not reload outbound results.' }
+                    }
+                    $reload = $true
+                    $clicked = Select-ItineraryCard -Itinerary $outbound
+                    if ($clicked -ne 'clicked') { throw "Could not open return choices ($clicked)." }
+                    $returnLoad = Wait-ShoppingBody -Seconds 20 -IgnoreRequestIds @($first.RequestId)
+                    if (-not $returnLoad) { throw 'Return flights did not load.' }
+                    $returnAll = @(Get-ShoppingItineraries -Raw $returnLoad.Body)
+                    if ($returnAll.Count -eq 0) { throw 'No readable return results.' }
+                    $returnMatches = @(Get-QualifyingDirections -Itineraries $returnAll)
+                    if ($returnMatches.Count -eq 0) {
+                        Write-RunLog 'No matching Delta return with a short Atlanta layover under the price cap.'
+                    }
+                    foreach ($returnTrip in $returnMatches) {
+                        $row = New-FareRow -Outbound $outbound -ReturnTrip $returnTrip -Depart $depart -ReturnDate $returnDate -SearchUrl $searchUrl -Cabin $cabin
+                        Add-CsvRecords -Path $CsvPath -Records @($row)
+                        $saved += $row
+                        Write-RunLog ('MATCH ${0}: {1} out, {2} back ({3}). Atlanta layovers {4} and {5} minutes.' -f $row.PriceUsd, $row.OutboundFlights, $row.ReturnFlights, $row.OutboundRoute, $row.OutboundAtlLayoverMinutes, $row.ReturnAtlLayoverMinutes)
                     }
                 }
-            }
-            if ($dateRows.Count -gt 0) {
-                Add-CsvRecords -Path $CsvPath -Records $dateRows
-                $saved += $dateRows
-                Write-RunLog ("Appended {0} row(s) for {1}." -f $dateRows.Count, $depart)
+                catch {
+                    $searchFailures += 1
+                    Write-RunLog ("Incomplete search for {0} via {1}: {2}" -f $depart, (Get-FlightText $outbound.Segments), $_.Exception.Message)
+                }
             }
         }
         catch {
@@ -1009,13 +1033,8 @@ try {
         }
     }
 
-    if ($saved.Count -eq 0) {
-        Write-RunLog "No matching fares to add. The CSV was left as it is."
-    }
-
-    if ($searchFailures -eq @($DepartureDate).Count) {
-        throw 'Google Flights did not return fare data for any departure date.'
-    }
+    Assert-SearchComplete -Failures $searchFailures -Skipped $script:skippedResults -SavedCount $saved.Count
+    Write-RunLog ("Fare check complete. Appended {0} matching row(s)." -f $saved.Count)
 }
 catch {
     Write-RunLog ("FAILED: {0}" -f $_.Exception.Message)
